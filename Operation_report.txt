@@ -1,0 +1,306 @@
+BEGIN
+    INSERT INTO analytics.agent_performance_summary
+    SELECT *
+    FROM (
+        WITH
+        calls AS (
+            SELECT DISTINCT
+                attempts.session_id,
+                attempts.parent_session_id,
+                attempts.contact_id,
+                attempts.agent_id,
+                attempts.completion_code_id,
+                comp.status_code,
+                comp.status_type,
+                comp.call_to_operator_flag,
+                comp.connected_flag,
+                comp.voice_flag,
+                camp.campaign_name,
+                attempts.job_id,
+                attempts.contact_attempt_time,
+                TRUNC(attempts.contact_attempt_time) AS attempt_date,
+                attempts.call_start_time,
+                attempts.agent_connect_time,
+                attempts.last_disposition_time,
+                attempts.call_completion_time,
+                TRUNC(attempts.call_start_time) AS call_date,
+                (attempts.call_completion_time - attempts.call_start_time) * 24 * 60 * 60 AS call_length_sec,
+                (attempts.call_completion_time - attempts.agent_connect_time) * 24 * 60 * 60 AS talk_time_sec,
+                attempts.callback_id,
+                CASE WHEN attempts.callback_id IN (0, 11) THEN 0 ELSE 1 END AS is_callback,
+                attr1.attribute_value AS product,
+                attr2.attribute_value AS segment,
+                attr3.attribute_value AS stream
+            FROM (
+                SELECT
+                    at1.contact_id,
+                    TO_DATE(TO_CHAR(at1.contact_attempt_time, 'dd.mm.yyyy hh24:mi:ss'), 'dd.mm.yyyy hh24:mi:ss') AS contact_attempt_time,
+                    TO_DATE(TO_CHAR(at1.call_start_time, 'dd.mm.yyyy hh24:mi:ss'), 'dd.mm.yyyy hh24:mi:ss') AS call_start_time,
+                    TO_DATE(TO_CHAR(at1.call_completion_time, 'dd.mm.yyyy hh24:mi:ss'), 'dd.mm.yyyy hh24:mi:ss') AS call_completion_time,
+                    TO_DATE(TO_CHAR(at1.last_disposition_time, 'dd.mm.yyyy hh24:mi:ss'), 'dd.mm.yyyy hh24:mi:ss') AS last_disposition_time,
+                    at1.completion_code_id,
+                    at1.agent_id,
+                    at1.job_id,
+                    at1.callback_id,
+                    TO_DATE(TO_CHAR(at1.agent_connect_time, 'dd.mm.yyyy hh24:mi:ss'), 'dd.mm.yyyy hh24:mi:ss') AS agent_connect_time,
+                    at1.session_id,
+                    CAST(at1.parent_session_id AS NUMBER) AS parent_session_id,
+                    at1.campaign_id,
+                    '1' AS source_table
+                FROM crm.contact_attempts at1
+
+                UNION ALL
+
+                SELECT
+                    at2.contact_id,
+                    TO_DATE(TO_CHAR(at2.contact_attempt_time, 'dd.mm.yyyy hh24:mi:ss'), 'dd.mm.yyyy hh24:mi:ss'),
+                    TO_DATE(TO_CHAR(at2.call_start_time, 'dd.mm.yyyy hh24:mi:ss'), 'dd.mm.yyyy hh24:mi:ss'),
+                    TO_DATE(TO_CHAR(at2.call_completion_time, 'dd.mm.yyyy hh24:mi:ss'), 'dd.mm.yyyy hh24:mi:ss'),
+                    TO_DATE(TO_CHAR(at2.last_disposition_time, 'dd.mm.yyyy hh24:mi:ss'), 'dd.mm.yyyy hh24:mi:ss'),
+                    at2.completion_code_id,
+                    at2.agent_id,
+                    at2.job_id,
+                    at2.callback_id,
+                    TO_DATE(TO_CHAR(at2.agent_connect_time, 'dd.mm.yyyy hh24:mi:ss'), 'dd.mm.yyyy hh24:mi:ss'),
+                    at2.session_id,
+                    CAST(at2.parent_session_id AS NUMBER),
+                    at2.campaign_id,
+                    '2' AS source_table
+                FROM crm.contact_attempts_history at2
+            ) attempts
+            LEFT JOIN analytics.status_codes comp ON comp.completion_code_id = attempts.completion_code_id
+            LEFT JOIN crm.campaigns camp ON camp.campaign_id = attempts.campaign_id
+            LEFT JOIN crm.contact_attributes attr1 ON attr1.contact_id = attempts.contact_id AND attr1.attribute_id = 235
+            LEFT JOIN crm.contact_attributes attr2 ON attr2.contact_id = attempts.contact_id AND attr2.attribute_id = 255
+            LEFT JOIN crm.contact_attributes attr3 ON attr3.contact_id = attempts.contact_id AND attr3.attribute_id = 278
+            WHERE camp.campaign_name IN (
+                SELECT strategy_name
+                FROM analytics.company_list
+                WHERE product IN ('PROD1', 'PROD2', 'PROD3', 'PROD4')
+                   OR (product IN ('PREM', 'DC', 'DC2') AND process IN ('OP', 'FOLLOWUP', 'FU'))
+            )
+            AND attempts.agent_id IS NOT NULL
+        ),
+        jobs AS (
+            SELECT DISTINCT job_id, name AS store_name
+            FROM crm.jobs j
+            LEFT JOIN crm.campaigns c ON j.campaign_id = c.campaign_id
+            WHERE name IN (
+                SELECT strategy_name
+                FROM analytics.company_list
+                WHERE product IN ('PROD1', 'PROD2', 'PROD3', 'PROD4')
+                   OR (product IN ('PREM', 'DC', 'DC2') AND process IN ('OP', 'FOLLOWUP', 'FU'))
+            )
+        ),
+        pre_summary AS (
+            SELECT
+                agent_id,
+                jobs.store_name,
+                attempt_date,
+                segment,
+                product,
+                stream,
+                SUM(talk_time_sec) AS total_talk_time
+            FROM calls
+            LEFT JOIN jobs ON jobs.job_id = calls.job_id
+            GROUP BY agent_id, jobs.store_name, attempt_date, segment, stream, product
+        ),
+        comp AS (
+            SELECT
+                agent_id,
+                jobs.store_name,
+                attempt_date,
+                segment,
+                product,
+                stream,
+                COUNT(CASE WHEN status_type = 2 THEN contact_id ELSE NULL END) AS accepted_calls,
+                COUNT(CASE WHEN status_type IN (1, 2) THEN contact_id ELSE NULL END) AS ended_calls,
+                COUNT(CASE WHEN status_type = 4 THEN contact_id ELSE NULL END) AS redials,
+                COUNT(CASE WHEN status_type = 2 AND is_callback = 1 THEN contact_id ELSE NULL END) AS accepted_callbacks,
+                COUNT(CASE WHEN status_type IN (1, 2) AND is_callback = 1 THEN contact_id ELSE NULL END) AS ended_callbacks,
+                COUNT(CASE WHEN call_to_operator_flag = 1 THEN contact_id ELSE NULL END) AS calls_over_5sec,
+                COUNT(CASE WHEN call_to_operator_flag = 0 THEN contact_id ELSE NULL END) AS calls_under_5sec,
+                COUNT(CASE WHEN call_to_operator_flag = 1 AND is_callback = 1 THEN contact_id ELSE NULL END) AS callback_over_5sec,
+                COUNT(CASE WHEN status_type = 3 THEN contact_id ELSE NULL END) AS auto_operator_calls,
+                COUNT(CASE WHEN completion_code_id = 158 THEN contact_id ELSE NULL END) AS auto_end_count,
+                COUNT(DISTINCT CASE WHEN parent_session_id IS NOT NULL THEN contact_id ELSE NULL END) AS reconnect_unique_count,
+                COUNT(CASE WHEN parent_session_id IS NOT NULL THEN contact_id ELSE NULL END) AS reconnect_count,
+                SUM(CASE WHEN (call_completion_time < agent_connect_time OR last_disposition_time < call_completion_time) THEN 0
+                    WHEN parent_session_id IS NOT NULL THEN (last_disposition_time - call_completion_time)
+                    ELSE NULL END) AS reconnect_update_time_sum,
+                SUM(CASE WHEN parent_session_id IS NOT NULL AND (call_completion_time < call_start_time OR agent_connect_time < call_start_time) THEN 0
+                    WHEN parent_session_id IS NOT NULL THEN (COALESCE(agent_connect_time, call_completion_time) - call_start_time)
+                    ELSE NULL END) AS reconnect_dial_time_sum,
+                SUM(talk_time_sec) AS total_talk_time
+            FROM calls
+            LEFT JOIN jobs ON jobs.job_id = calls.job_id
+            GROUP BY agent_id, attempt_date, jobs.store_name, segment, product, stream
+        ),
+        session_ids AS (
+            SELECT DISTINCT
+                c.session_id,
+                jobs.store_name,
+                c.agent_id,
+                c.attempt_date,
+                c.segment,
+                c.product,
+                c.stream
+            FROM calls c
+            LEFT JOIN jobs ON jobs.job_id = c.job_id
+            WHERE callback_id <> 0
+        ),
+        full_list AS (
+            SELECT DISTINCT
+                c.parent_session_id AS id,
+                jobs.store_name,
+                c.segment,
+                c.product,
+                c.stream,
+                c.agent_id,
+                c.attempt_date
+            FROM calls c
+            LEFT JOIN jobs ON jobs.job_id = c.job_id
+            WHERE session_id IN (SELECT session_id FROM session_ids) AND parent_session_id IS NOT NULL
+            UNION ALL
+            SELECT
+                s.session_id AS id,
+                s.store_name,
+                s.segment,
+                s.product,
+                s.stream,
+                s.agent_id,
+                s.attempt_date
+            FROM session_ids s
+        ),
+        callback_summary AS (
+            SELECT
+                fl.attempt_date,
+                fl.agent_id,
+                fl.store_name,
+                fl.segment,
+                fl.product,
+                fl.stream,
+                SUM(CASE WHEN ch.event_type IN (0, 12) THEN 
+                    (TO_DATE(SUBSTR(ch.end_time,1,17),'dd.mm.yyyy hh24:mi:ss') - TO_DATE(SUBSTR(ch.start_time,1,17),'dd.mm.yyyy hh24:mi:ss')) * 24 * 60 * 60
+                    ELSE NULL END) AS callback_talk_time,
+                SUM(CASE WHEN ch.event_type = 9 THEN
+                    (TO_DATE(SUBSTR(ch.end_time,1,17),'dd.mm.yyyy hh24:mi:ss') - TO_DATE(SUBSTR(ch.start_time,1,17),'dd.mm.yyyy hh24:mi:ss')) * 24 * 60 * 60
+                    ELSE NULL END) AS callback_acw_time
+            FROM full_list fl
+            LEFT JOIN crm.agent_contact_history ch ON ch.session_id = fl.id
+            GROUP BY fl.attempt_date, fl.agent_id, fl.store_name, fl.segment, fl.product, fl.stream
+        ),
+        breaks AS (
+            SELECT
+                session.agent_id,
+                TRUNC(session.login_time) AS break_date,
+                SUM(CASE WHEN code.description = 'Short Break' THEN aux.duration ELSE 0 END) AS short_break,
+                SUM(CASE WHEN code.description = 'Technical Issue' THEN aux.duration ELSE 0 END) AS technical_issues,
+                SUM(CASE WHEN code.description = 'Lunch Break' THEN aux.duration ELSE 0 END) AS lunch_break,
+                SUM(CASE WHEN code.description = 'Work on SV' THEN aux.duration ELSE 0 END) AS sv_work,
+                SUM(CASE WHEN code.description = 'System Default' THEN aux.duration ELSE 0 END) AS system_default,
+                SUM(CASE WHEN code.description = 'Business Advocate' THEN aux.duration ELSE 0 END) AS business_advocate,
+                SUM(CASE WHEN code.description = 'Desktop Break' THEN aux.duration ELSE 0 END) AS desktop_break,
+                SUM(CASE WHEN code.description = 'Outbound' THEN aux.duration ELSE 0 END) AS outbound,
+                SUM(CASE WHEN code.description = 'System Initiated Break' THEN aux.duration ELSE 0 END) AS system_initiated_break,
+                SUM(CASE WHEN code.description = 'Education' THEN aux.duration ELSE 0 END) AS education
+            FROM crm.agent_aux_durations aux
+            LEFT JOIN crm.agent_sessions session ON session.session_id = aux.session_id
+            LEFT JOIN crm.aux_codes code ON code.code_id = aux.code_id
+            GROUP BY session.agent_id, TRUNC(session.login_time)
+        ),
+        logins AS (
+            SELECT
+                TO_DATE(TO_CHAR(MIN(login_time), 'dd.mm.yyyy hh24:mi:ss'), 'dd.mm.yyyy hh24:mi:ss') AS login_time,
+                TO_DATE(TO_CHAR(MAX(logout_time), 'dd.mm.yyyy hh24:mi:ss'), 'dd.mm.yyyy hh24:mi:ss') AS logout_time,
+                SUM(job_waiting_idle_duration) AS idle_duration,
+                SUM(total_off_job_break_duration) AS break_duration,
+                agent_id,
+                TRUNC(login_time) AS login_date
+            FROM crm.agent_sessions
+            GROUP BY agent_id, TRUNC(login_time)
+        ),
+        summary AS (
+            SELECT
+                j.agent_id,
+                emp.full_name AS agent_name,
+                j.agent_name AS system_agent_name,
+                emp.supervisor AS supervisor_name,
+                jobs.store_name,
+                TRUNC(job.job_attach_time) AS report_date,
+                SUM(job.total_talk_duration) AS total_talk_duration,
+                SUM(job.total_acw_duration) AS total_acw_duration,
+                SUM(job.total_idle_duration) AS total_idle_duration,
+                SUM(job.call_count) AS call_count,
+                SUM(job.callback_accept_count) AS callback_accept_count,
+                SUM(job.callback_reject_count) AS callback_reject_count,
+                SUM(job.total_in_job_break_duration) AS in_job_break_duration,
+                SUM(job.acw_count) AS acw_count,
+                SUM(job.idle_count) AS idle_count,
+                SUM(job.callback_reject_count + job.callback_accept_count) AS total_callbacks,
+                SUM(job.total_preview_duration) AS preview_duration,
+                SUM(job.total_dialing_duration) AS dialing_duration,
+                SUM(job.dialing_count) AS dialing_count,
+                SUM(job.total_hold_duration) AS hold_duration
+            FROM crm.agent_job_history job
+            LEFT JOIN crm.agent_sessions j ON job.agent_session_id = j.session_id
+            LEFT JOIN analytics.employees emp ON emp.agent_id = j.agent_id AND emp.agent_name = j.agent_name
+            LEFT JOIN jobs ON jobs.job_id = job.job_id
+            GROUP BY j.agent_id, emp.full_name, j.agent_name, emp.supervisor, jobs.store_name, TRUNC(job.job_attach_time)
+        ),
+        final AS (
+            SELECT
+                summary.store_name,
+                comp.product,
+                comp.segment,
+                comp.stream,
+                summary.agent_id AS agent_identifier,
+                summary.agent_name,
+                summary.system_agent_name,
+                summary.supervisor_name AS supervisor,
+                summary.report_date,
+                logins.login_time,
+                logins.logout_time,
+                NVL(NVL(comp.total_talk_time, 0) + NVL(cb.callback_talk_time, 0), 0) AS talk_time_sec,
+                NVL(NVL(comp.accepted_calls, 0) + NVL(comp.accepted_callbacks, 0), 0) AS accepted_calls,
+                NVL(comp.ended_calls, 0) AS ended_calls,
+                NVL(comp.redials, 0) AS redials,
+                NVL(comp.callback_over_5sec, 0) AS callback_over_5sec,
+                NVL(comp.auto_operator_calls, 0) AS auto_operator_calls,
+                NVL(comp.auto_end_count, 0) AS auto_end_count,
+                NVL(comp.reconnect_unique_count, 0) AS reconnect_unique_count,
+                NVL(comp.reconnect_count, 0) AS reconnect_count,
+                NVL(comp.reconnect_update_time_sum, 0) AS reconnect_update_time_sum,
+                NVL(comp.reconnect_dial_time_sum, 0) AS reconnect_dial_time_sum,
+                NVL(breaks.short_break, 0) AS short_break,
+                NVL(breaks.technical_issues, 0) AS technical_issues,
+                NVL(breaks.lunch_break, 0) AS lunch_break,
+                NVL(breaks.sv_work, 0) AS sv_work,
+                NVL(breaks.system_default, 0) AS system_default,
+                NVL(breaks.business_advocate, 0) AS business_advocate,
+                NVL(breaks.desktop_break, 0) AS desktop_break,
+                NVL(breaks.outbound, 0) AS outbound,
+                NVL(breaks.system_initiated_break, 0) AS system_initiated_break,
+                NVL(breaks.education, 0) AS education
+            FROM summary
+            LEFT JOIN comp ON summary.agent_id = comp.agent_id AND summary.report_date = comp.attempt_date AND summary.store_name = comp.store_name
+                AND summary.product = comp.product AND summary.segment = comp.segment AND summary.stream = comp.stream
+            LEFT JOIN callback_summary cb ON summary.agent_id = cb.agent_id AND summary.report_date = cb.attempt_date AND summary.store_name = cb.store_name
+                AND summary.product = cb.product AND summary.segment = cb.segment AND summary.stream = cb.stream
+            LEFT JOIN breaks ON summary.agent_id = breaks.agent_id AND summary.report_date = breaks.break_date
+            LEFT JOIN logins ON summary.agent_id = logins.agent_id AND summary.report_date = logins.login_date
+            LEFT JOIN jobs ON jobs.store_name = summary.store_name
+        )
+        SELECT *
+        FROM final
+        LEFT JOIN analytics.company_list list ON final.store_name = list.strategy_name
+        WHERE store_name IN (
+            SELECT strategy_name
+            FROM analytics.company_list
+            WHERE product IN ('PROD1', 'PROD2', 'PROD3', 'PROD4')
+               OR (product IN ('PREM', 'DC', 'DC2') AND process IN ('OP', 'FOLLOWUP', 'FU'))
+        )
+        AND report_date >= TO_DATE('01.01.2023', 'dd.mm.yyyy')
+    ) a;
+    COMMIT;
+END;
